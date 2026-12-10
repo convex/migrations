@@ -198,9 +198,10 @@ export const migrate = mutation({
       // By throwing an error, the transaction will be rolled back and nothing
       // will be scheduled.
       console.debug({ args, state });
-      throw new Error(
-        "Error: Dry run attempted to update state - rolling back transaction.",
-      );
+      const status = await getMigrationState(ctx, state);
+      status.batchSize = batchSize;
+      status.next = next_?.map((n) => n.name);
+      throw new ConvexError({ kind: "DRY RUN", status });
     }
     return getMigrationState(ctx, state);
   },
