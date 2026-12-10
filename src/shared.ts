@@ -16,6 +16,8 @@ export type MigrationResult = {
   continueCursor: string;
   isDone: boolean;
   processed: number;
+  /** Milliseconds to wait before the next batch or the next migration in a series. */
+  delay?: number;
 };
 
 export const migrationStatus = v.object({
