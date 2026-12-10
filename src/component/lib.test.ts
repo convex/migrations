@@ -194,6 +194,62 @@ describe("defer", () => {
   });
 });
 
+describe("series", () => {
+  test("the next migration reads in progress once it is scheduled", async () => {
+    vi.useFakeTimers();
+    const t = createTest();
+    const [first, second] = await t.run(() =>
+      Promise.all([
+        createFunctionHandle(api.fns.doneMigration),
+        createFunctionHandle(api.fns.doneMigration2),
+      ]),
+    );
+    await t.mutation(api.lib.migrate, {
+      name: "first",
+      fnHandle: first,
+      next: [{ name: "second", fnHandle: second }],
+      dryRun: false,
+    });
+    const [waiting] = await t.query(api.lib.getStatus, { names: ["second"] });
+    expect(waiting?.state).toBe("inProgress");
+
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    const [done] = await t.query(api.lib.getStatus, { names: ["second"] });
+    expect(done?.state).toBe("success");
+    expect(done?.processed).toBe(2);
+    vi.useRealTimers();
+  });
+
+  test("a next migration already running is not scheduled again", async () => {
+    vi.useFakeTimers();
+    const t = createTest();
+    const [first, second] = await t.run(() =>
+      Promise.all([
+        createFunctionHandle(api.fns.doneMigration),
+        createFunctionHandle(api.fns.inProgressMigration),
+      ]),
+    );
+    await t.mutation(api.lib.migrate, {
+      name: "second",
+      fnHandle: second,
+      dryRun: false,
+    });
+    await t.mutation(api.lib.migrate, {
+      name: "first",
+      fnHandle: first,
+      next: [{ name: "second", fnHandle: second }],
+      dryRun: false,
+    });
+    const workers = await t.run(async (ctx) =>
+      (await ctx.db.system.query("_scheduled_functions").collect()).filter(
+        (job) => job.state.kind === "pending",
+      ),
+    );
+    expect(workers).toHaveLength(1);
+    vi.useRealTimers();
+  });
+});
+
 describe("cancel", () => {
   test("throws error if migration not found", async () => {
     // For cancel, ConvexTest-like patterns would be similar – this code demonstrates minimal direct call

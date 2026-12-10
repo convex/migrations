@@ -160,15 +160,42 @@ export const migrate = mutation({
             .unique();
           if (args.reset || !doc || !doc.isDone) {
             const [nextFn, ...rest] = next.slice(i);
-            if (nextFn) {
-              await ctx.scheduler.runAfter(0, api.lib.migrate, {
-                name: nextFn.name,
-                fnHandle: nextFn.fnHandle,
-                next: rest,
-                batchSize,
-                dryRun,
-                ...(args.reset ? { reset: true, cursor: null } : {}),
-              });
+            const worker =
+              doc?.workerId &&
+              (await ctx.db.system.get("_scheduled_functions", doc.workerId));
+            const running =
+              worker &&
+              (worker.state.kind === "pending" ||
+                worker.state.kind === "inProgress");
+            if (nextFn && !running) {
+              const workerId = await ctx.scheduler.runAfter(
+                0,
+                api.lib.migrate,
+                {
+                  name: nextFn.name,
+                  fnHandle: nextFn.fnHandle,
+                  next: rest,
+                  batchSize,
+                  dryRun,
+                  ...(args.reset ? { reset: true, cursor: null } : {}),
+                },
+              );
+              // Recorded now, so the next migration reads in progress until its worker runs.
+              if (doc) {
+                await ctx.db.patch("migrations", doc._id, {
+                  workerId,
+                  error: undefined,
+                });
+              } else {
+                await ctx.db.insert("migrations", {
+                  name: nextFn.name,
+                  workerId,
+                  cursor: null,
+                  isDone: false,
+                  processed: 0,
+                  latestStart: Date.now(),
+                });
+              }
             }
             break;
           }
