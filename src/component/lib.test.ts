@@ -367,3 +367,25 @@ describe("reset", () => {
     expect(result.state).toBe("success");
   });
 });
+
+describe("clearAll", () => {
+  test("cancels a pending worker so it doesn't recreate the cleared row", async () => {
+    vi.useFakeTimers();
+    const t = createTest();
+    const fnHandle = await t.run(() =>
+      createFunctionHandle(api.fns.inProgressMigration),
+    );
+    const started = await t.mutation(api.lib.migrate, {
+      name: "testMigration",
+      fnHandle,
+      dryRun: false,
+    });
+    expect(started.state).toBe("inProgress");
+    await t.mutation(api.lib.clearAll, {});
+    vi.runOnlyPendingTimers();
+    await t.finishInProgressScheduledFunctions();
+    const rows = await t.run((ctx) => ctx.db.query("migrations").collect());
+    expect(rows).toEqual([]);
+    vi.useRealTimers();
+  });
+});
