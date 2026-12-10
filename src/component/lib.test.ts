@@ -349,6 +349,39 @@ describe("reset", () => {
     expect(statuses[0]!.cursor).toBe(null);
   });
 
+  test("a reset worker recorded as the migration's worker does not cancel itself", async () => {
+    vi.useFakeTimers();
+    const t = createTest();
+    const fnHandle = await t.run(() =>
+      createFunctionHandle(api.fns.inProgressMigration),
+    );
+    const workerId = await t.run(async (ctx) => {
+      const workerId = await ctx.scheduler.runAfter(0, api.lib.migrate, {
+        name: "testMigration",
+        fnHandle,
+        cursor: null,
+        reset: true,
+        dryRun: false,
+        oneBatchOnly: true,
+      });
+      await ctx.db.insert("migrations", {
+        name: "testMigration",
+        latestStart: Date.now(),
+        workerId,
+        isDone: false,
+        cursor: "someCursor",
+        processed: 5,
+      });
+      return workerId;
+    });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    const worker = await t.run((ctx) =>
+      ctx.db.system.get("_scheduled_functions", workerId),
+    );
+    expect(worker?.state.kind).toBe("success");
+    vi.useRealTimers();
+  });
+
   test("reset on a fresh migration (no prior state) works", async () => {
     const t = createTest();
     const fnHandle = await t.run(() =>

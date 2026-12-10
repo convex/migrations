@@ -86,3 +86,35 @@ test("ordinary resume after first-batch failure preserves latestStart", async ()
   expect(await f.status()).toEqual(result);
   expect((await f.row())?.optionalField).toBe("migrated");
 });
+
+test("reset:true while a worker is pending restarts the migration", async () => {
+  const t = createTest();
+  component.register(t);
+  for (let i = 0; i < 3; i++) {
+    await t.run((ctx) =>
+      ctx.db.insert("myTable", { requiredField: "ok", unionField: i }),
+    );
+  }
+  const run = (options: { reset?: boolean }) =>
+    t.run((ctx) =>
+      migrations.runOne(ctx, internal.fns.setOptionalField, {
+        batchSize: 1,
+        ...options,
+      }),
+    );
+  const first = await run({});
+  expect(first).toMatchObject({ state: "inProgress", processed: 1 });
+  vi.setSystemTime(2000);
+  const reset = await run({ reset: true });
+  expect(reset).toMatchObject({ state: "inProgress", processed: 1 });
+  expect(reset.latestStart).toBeGreaterThan(first.latestStart);
+  await t.finishAllScheduledFunctions(vi.runAllTimers);
+  const [status] = await t.run((ctx) =>
+    migrations.getStatus(ctx, { migrations: [internal.fns.setOptionalField] }),
+  );
+  expect(status).toMatchObject({
+    state: "success",
+    processed: 3,
+    latestStart: reset.latestStart,
+  });
+});
