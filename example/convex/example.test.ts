@@ -141,6 +141,54 @@ describe("example", () => {
     expect(second?.processed).toBe(first?.processed);
   });
 
+  test("runToCompletion no-ops while a worker is pending and does not rewind it", async () => {
+    const t = initConvexTest();
+    await t.mutation(internal.example.seed, { count: 10 });
+    const first = await t.run((ctx) =>
+      migrations.runOne(ctx, internal.example.setDefaultValue, {
+        batchSize: 2,
+      }),
+    );
+    expect(first).toMatchObject({ state: "inProgress", processed: 2 });
+    const second = await t.run((ctx) =>
+      runToCompletion(
+        ctx,
+        components.migrations,
+        internal.example.setDefaultValue,
+        { batchSize: 2 },
+      ),
+    );
+    expect(second).toMatchObject({ state: "inProgress", processed: 2 });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    const [status] = await t.run((ctx) =>
+      migrations.getStatus(ctx, {
+        migrations: [internal.example.setDefaultValue],
+      }),
+    );
+    expect(status).toMatchObject({ isDone: true, processed: 10 });
+  });
+
+  test("two runToCompletion loops do not rewind each other", async () => {
+    const t = initConvexTest();
+    await t.mutation(internal.example.seed, { count: 10 });
+    const run = () =>
+      t.action((ctx) =>
+        runToCompletion(
+          ctx,
+          components.migrations,
+          internal.example.setDefaultValue,
+          { batchSize: 2 },
+        ),
+      );
+    await Promise.all([run(), run()]);
+    const [status] = await t.run((ctx) =>
+      migrations.getStatus(ctx, {
+        migrations: [internal.example.setDefaultValue],
+      }),
+    );
+    expect(status).toMatchObject({ isDone: true, processed: 10 });
+  });
+
   test("runSerially no-ops when the first migration is already in progress", async () => {
     const t = initConvexTest();
     await t.mutation(internal.example.seed, { count: 10 });
@@ -158,7 +206,9 @@ describe("example", () => {
         internal.example.validateRequiredField,
       ]),
     );
-    expect(second?.name).toBe(getFunctionName(internal.example.setDefaultValue));
+    expect(second?.name).toBe(
+      getFunctionName(internal.example.setDefaultValue),
+    );
     expect(second?.state).toBe("inProgress");
     expect(second?.processed).toBe(first?.processed);
   });
