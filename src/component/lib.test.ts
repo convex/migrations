@@ -30,6 +30,12 @@ const { api, createTest } = app.defineModules({
         };
       },
     }),
+    failingMigration: app.mutation({
+      args: vMigrationArgs,
+      handler: async (): Promise<MigrationResult> => {
+        throw new Error("first batch failed");
+      },
+    }),
     inProgressMigration: app.mutation({
       args: vMigrationArgs,
       handler: async (): Promise<MigrationResult> => {
@@ -93,6 +99,154 @@ describe("migrate", () => {
     await expect(t.mutation(api.lib.migrate, args)).rejects.toThrow(
       "Invalid fnHandle",
     );
+  });
+});
+
+describe("defer", () => {
+  test("saves a first-batch failure instead of throwing it", async () => {
+    vi.useFakeTimers();
+    const t = createTest();
+    const fnHandle = await t.run(() =>
+      createFunctionHandle(api.fns.failingMigration),
+    );
+    const started = await t.mutation(api.lib.migrate, {
+      name: "deferred",
+      fnHandle,
+      dryRun: false,
+      defer: true,
+    });
+    expect(started.state).toBe("inProgress");
+    expect(started.processed).toBe(0);
+
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    const [status] = await t.query(api.lib.getStatus, { names: ["deferred"] });
+    expect(status?.state).toBe("failed");
+    expect(status?.error).toBe("first batch failed");
+    vi.useRealTimers();
+  });
+
+  test("a deferred restart of a failed migration reads in progress", async () => {
+    vi.useFakeTimers();
+    const t = createTest();
+    const fnHandle = await t.run(() =>
+      createFunctionHandle(api.fns.doneMigration),
+    );
+    await t.run((ctx) =>
+      ctx.db.insert("migrations", {
+        name: "deferred",
+        latestStart: Date.now(),
+        isDone: false,
+        cursor: "someCursor",
+        processed: 5,
+        error: "earlier failure",
+      }),
+    );
+    const restarted = await t.mutation(api.lib.migrate, {
+      name: "deferred",
+      fnHandle,
+      dryRun: false,
+      defer: true,
+    });
+    expect(restarted.state).toBe("inProgress");
+    expect(restarted.error).toBeUndefined();
+
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    const [status] = await t.query(api.lib.getStatus, { names: ["deferred"] });
+    expect(status?.state).toBe("success");
+    expect(status?.processed).toBe(6);
+    vi.useRealTimers();
+  });
+
+  test("a deferred start can be canceled before its first batch", async () => {
+    vi.useFakeTimers();
+    const t = createTest();
+    const fnHandle = await t.run(() =>
+      createFunctionHandle(api.fns.doneMigration),
+    );
+    await t.mutation(api.lib.migrate, {
+      name: "deferred",
+      fnHandle,
+      dryRun: false,
+      defer: true,
+    });
+    const canceled = await t.mutation(api.lib.cancel, { name: "deferred" });
+    expect(canceled.state).toBe("canceled");
+
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    const [status] = await t.query(api.lib.getStatus, { names: ["deferred"] });
+    expect(status?.processed).toBe(0);
+    vi.useRealTimers();
+  });
+
+  test("refuses a deferred dry run", async () => {
+    const t = createTest();
+    const fnHandle = await t.run(() =>
+      createFunctionHandle(api.fns.doneMigration),
+    );
+    await expect(
+      t.mutation(api.lib.migrate, {
+        name: "deferred",
+        fnHandle,
+        dryRun: true,
+        defer: true,
+      }),
+    ).rejects.toThrow("A dry run can't be deferred");
+  });
+});
+
+describe("series", () => {
+  test("the next migration reads in progress once it is scheduled", async () => {
+    vi.useFakeTimers();
+    const t = createTest();
+    const [first, second] = await t.run(() =>
+      Promise.all([
+        createFunctionHandle(api.fns.doneMigration),
+        createFunctionHandle(api.fns.doneMigration2),
+      ]),
+    );
+    await t.mutation(api.lib.migrate, {
+      name: "first",
+      fnHandle: first,
+      next: [{ name: "second", fnHandle: second }],
+      dryRun: false,
+    });
+    const [waiting] = await t.query(api.lib.getStatus, { names: ["second"] });
+    expect(waiting?.state).toBe("inProgress");
+
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    const [done] = await t.query(api.lib.getStatus, { names: ["second"] });
+    expect(done?.state).toBe("success");
+    expect(done?.processed).toBe(2);
+    vi.useRealTimers();
+  });
+
+  test("a next migration already running is not scheduled again", async () => {
+    vi.useFakeTimers();
+    const t = createTest();
+    const [first, second] = await t.run(() =>
+      Promise.all([
+        createFunctionHandle(api.fns.doneMigration),
+        createFunctionHandle(api.fns.inProgressMigration),
+      ]),
+    );
+    await t.mutation(api.lib.migrate, {
+      name: "second",
+      fnHandle: second,
+      dryRun: false,
+    });
+    await t.mutation(api.lib.migrate, {
+      name: "first",
+      fnHandle: first,
+      next: [{ name: "second", fnHandle: second }],
+      dryRun: false,
+    });
+    const workers = await t.run(async (ctx) =>
+      (await ctx.db.system.query("_scheduled_functions").collect()).filter(
+        (job) => job.state.kind === "pending",
+      ),
+    );
+    expect(workers).toHaveLength(1);
+    vi.useRealTimers();
   });
 });
 
