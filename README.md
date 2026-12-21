@@ -363,6 +363,80 @@ As part of your build and deploy command, you can chain the corresponding
 npx convex deploy --cmd 'npm run build' && npx convex run convex/migrations.ts:runAll --prod
 ```
 
+### Retiring completed migrations
+
+Because `@convex-dev/migrations` tracks completion by function name, reusing a
+completed migration name would silently skip it on deployments where it already
+ran. Instead of keeping every historical migration module deployed forever, you
+can retire completed migrations to a `retired` tombstone list and let your
+active migration list converge toward empty (`[]`) in steady state:
+
+1. **Verify completion across every deployment** using
+   `verifyRetiredMigrations`. Capture each deployment's snapshot by passing the
+   explicit `migrations` list (canonical function names or function references)
+   to `getStatus` (so `getStatus`'s default `limit` cannot truncate older rows
+   and produce false `"missing"` verdicts):
+
+   ```ts
+   import { verifyRetiredMigrations } from "@convex-dev/migrations";
+
+   const candidates = ["migrations:setDefaultValue"] as const;
+
+   // Capture per-deployment snapshots with explicit `migrations` to avoid limit truncation:
+   // const prodStatuses = await migrations.getStatus(ctx, { migrations: candidates });
+   // const stagingStatuses = await migrations.getStatus(ctx, { migrations: candidates });
+
+   const verdict = verifyRetiredMigrations(candidates, {
+     prod: prodStatuses,
+     staging: stagingStatuses,
+   });
+   if (!verdict.ok) {
+     throw new Error(JSON.stringify(verdict.blocked, null, 2));
+   }
+   ```
+
+   `verifyRetiredMigrations` requires a non-empty `deployments` map (failing
+   closed if empty or malformed) and blocks any candidate that is missing,
+   duplicate/contradictory, not done, not `"success"`, or has an error. If
+   `candidates` is empty and `deployments` is valid, it returns
+   `{ ok: true, ready: [], blocked: [] }`.
+
+2. **Delete the completed migration code and record its tombstone** in
+   `new Migrations(component, { retired })`, which is the authoritative
+   enforcement point guarding `define`, `runner`, `runOne`, `runSerially`, and
+   `runToCompletion` (for migrations defined on that instance, or when passing
+   `{ retired }` directly to `runToCompletion`):
+
+   ```ts
+   export const RETIRED_MIGRATIONS = ["migrations:setDefaultValue"] as const;
+
+   export const migrations = new Migrations(components.migrations, {
+     schema,
+     retired: RETIRED_MIGRATIONS,
+   });
+
+   // Empty active series behaves cleanly as a no-op in steady state.
+   export const runAll = migrations.runner([]);
+   ```
+
+   Passing `{ retired }` to `migrations.runner(...)` adds runner-local
+   tombstones (merged with the `Migrations` instance's list) that apply to that
+   runner's registration and `fn`/`next` arguments. Tombstone lists are
+   validated eagerly (rejecting empty, malformed, or duplicate names, and
+   canonicalizing default-export names like `"migrations/foo:default"` to
+   `"migrations/foo"` to match Convex's `getFunctionName`). Without
+   `migrationsLocationPrefix`, a colon-less name like `"migrations/foo"` or
+   `"foo"` refers to a default-export module path rather than a named export in
+   `migrations.ts`.
+
+3. **Guard against name reuse in unit tests / CI** without booting Convex:
+
+   ```ts
+   import { assertNoRetiredMigrationReused } from "@convex-dev/migrations";
+
+   assertNoRetiredMigrationReused(activeMigrations, RETIRED_MIGRATIONS);
+   ```
+
 ## Configuration options
 
 ### Override the internalMutation to apply custom DB behavior
