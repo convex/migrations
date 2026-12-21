@@ -10,4 +10,4 @@ default-export Convex function names, clean no-op handling for empty
 than silently acting as a generic runner), and pure helpers
 `validateRetiredMigrations`, `assertNoRetiredMigrationReused`, and
 `verifyRetiredMigrations` for unit tests, CI, and multi-deployment retirement
-verification.
+verification (#105).
