@@ -5,7 +5,6 @@ import {
   defineSchema,
   defineTable,
   type DocumentByName,
-  type FunctionReference,
   type GenericActionCtx,
   type GenericDataModel,
   type GenericMutationCtx,
@@ -36,6 +35,27 @@ import { ConvexError, type GenericId } from "convex/values";
 import type { ComponentApi } from "../component/_generated/component.js";
 import type { MigrationFunctionHandle } from "../component/lib.js";
 import { logStatusAndInstructions } from "./log.js";
+import {
+  assertNamesNotRetired,
+  assertNoRetiredMigrationReused,
+  type BlockedMigration,
+  type MigrationFunctionReference,
+  type RetiredMigrationOptions,
+  type RetirementVerificationResult,
+  validateRetiredMigrations,
+  verifyRetiredMigrations,
+} from "./retired.js";
+export type {
+  BlockedMigration,
+  MigrationFunctionReference,
+  RetiredMigrationOptions,
+  RetirementVerificationResult,
+};
+export {
+  assertNoRetiredMigrationReused,
+  validateRetiredMigrations,
+  verifyRetiredMigrations,
+};
 
 // Note: this value is hard-coded in the docstring below. Please keep in sync.
 export const DEFAULT_BATCH_SIZE = 100;
@@ -50,6 +70,13 @@ export class Migrations<
     ? DataModelFromSchemaDefinition<Schema>
     : DM,
 > {
+  /**
+   * Validated canonical names of retired migration tombstones configured on
+   * this `Migrations` instance.
+   */
+  public readonly retired: readonly string[];
+  private readonly retiredSet: ReadonlySet<string>;
+
   /**
    * Makes the migration wrapper, with types for your own tables.
    *
@@ -116,8 +143,26 @@ export class Migrations<
        * ```
        */
       schema?: Schema;
+      /**
+       * Append-only list of completed migration names that have been retired
+       * from active code (for example `["migrations:oldMigration"]`).
+       *
+       * Validated eagerly on construction (rejecting empty, malformed, or
+       * duplicate names). Any attempt to register or run an active migration
+       * whose name matches a retired tombstone fails closed.
+       */
+      retired?: readonly string[];
     },
-  ) {}
+  ) {
+    const validatedRetired =
+      options?.retired !== undefined
+        ? validateRetiredMigrations(options.retired, {
+            migrationsLocationPrefix: options.migrationsLocationPrefix,
+          })
+        : [];
+    this.retired = Object.freeze(validatedRetired);
+    this.retiredSet = new Set(validatedRetired);
+  }
 
   /**
    * Creates a migration runner that can be called from the CLI or dashboard.
@@ -130,6 +175,13 @@ export class Migrations<
    * ```
    * CLI: `npx convex run migrations:runMyMigration`
    *
+   * Or for a series of migrations (including `[]` in zero-active steady state):
+   * ```ts
+   * export const runAll = migrations.runner([internal.migrations.myMigration], {
+   *   retired: ["migrations:oldMigration"],
+   * });
+   * ```
+   *
    * Or for any migration:
    * ```ts
    * export const run = runner();
@@ -139,43 +191,112 @@ export class Migrations<
    * Where `myMigration` is the name of the migration function, defined in
    * "convex/migrations.ts" along with the run function.
    *
-   * @param specificMigration If you want a migration runner for one migration,
-   * pass in the migration function reference like `internal.migrations.foo`.
-   * Otherwise it will be a generic runner that requires the migration name.
+   * @param specificMigrationOrSeries If you want a migration runner for one
+   * migration or an ordered series, pass a migration function reference like
+   * `internal.migrations.foo` or an array of references. Otherwise it will be a
+   * generic runner that requires the migration name at invocation time.
+   * @param options Optional runner settings, such as additional `retired`
+   * migration tombstones merged with those configured on `Migrations`.
    * @returns An internal mutation,
    */
   runner(
     specificMigrationOrSeries?:
-      | MigrationFunctionReference
-      | MigrationFunctionReference[],
+      MigrationFunctionReference | readonly MigrationFunctionReference[],
+    options?: {
+      /**
+       * Additional retired migration tombstone names that this runner refuses
+       * to register or execute, merged with any `retired` names configured on
+       * the `Migrations` instance.
+       */
+      retired?: readonly string[];
+    },
   ) {
+    const runnerRetired =
+      options?.retired !== undefined
+        ? validateRetiredMigrations(options.retired, {
+            migrationsLocationPrefix: this.options?.migrationsLocationPrefix,
+          })
+        : [];
+    const effectiveRetired: ReadonlySet<string> =
+      runnerRetired.length > 0
+        ? new Set([...this.retiredSet, ...runnerRetired])
+        : this.retiredSet;
+
+    const isSeries = Array.isArray(specificMigrationOrSeries);
+    const series: MigrationFunctionReference[] | undefined = isSeries
+      ? [...specificMigrationOrSeries]
+      : undefined;
+    const singleMigration: MigrationFunctionReference | undefined = isSeries
+      ? undefined
+      : (specificMigrationOrSeries as MigrationFunctionReference | undefined);
+
+    if (series) {
+      assertNamesNotRetired(
+        series.map(getFunctionName),
+        effectiveRetired,
+        "register",
+      );
+    } else if (singleMigration) {
+      assertNamesNotRetired(
+        [getFunctionName(singleMigration)],
+        effectiveRetired,
+        "register",
+      );
+    }
+
     return internalMutationGeneric({
       args: vMigrationArgs,
       handler: async (ctx, args) => {
-        const [specificMigration, next] = Array.isArray(
-          specificMigrationOrSeries,
-        )
-          ? [
-              specificMigrationOrSeries[0],
-              await Promise.all(
-                specificMigrationOrSeries.slice(1).map(async (fnRef) => ({
-                  name: getFunctionName(fnRef),
-                  fnHandle: await createFunctionHandle(fnRef),
-                })),
-              ),
-            ]
-          : [specificMigrationOrSeries, undefined];
-        if (args.fn && specificMigration) {
+        if (series) {
+          if (series.length === 0) {
+            const requestedNames = [
+              ...(args.fn ? [this.prefixedName(args.fn)] : []),
+              ...(args.next ?? []).map((nextFn) => this.prefixedName(nextFn)),
+            ];
+            assertNamesNotRetired(requestedNames, effectiveRetired, "run");
+            if (args.fn !== undefined || (args.next && args.next.length > 0)) {
+              throw new Error(
+                "Cannot specify fn or next on an empty migration series runner; call migrations.runner() without arguments for a generic runner.",
+              );
+            }
+            return { Status: "No active migrations to run." };
+          }
+          if (args.fn) {
+            throw new Error("Specify only one of fn or specificMigration");
+          }
+          const [firstMigration, ...rest] = series;
+          const next = await Promise.all(
+            rest.map(async (fnRef) => ({
+              name: getFunctionName(fnRef),
+              fnHandle: await createFunctionHandle(fnRef),
+            })),
+          );
+          return await this._runInteractive(
+            ctx,
+            args,
+            firstMigration,
+            next,
+            effectiveRetired,
+          );
+        }
+
+        if (args.fn && singleMigration) {
           throw new Error("Specify only one of fn or specificMigration");
         }
-        if (!args.fn && !specificMigration) {
+        if (!args.fn && !singleMigration) {
           throw new Error(
             `Specify the migration: '{"fn": "migrations:foo"}'\n` +
               "Or initialize a `runner` runner specific to the migration like\n" +
               "`export const runMyMigration = runner(internal.migrations.myMigration)`",
           );
         }
-        return await this._runInteractive(ctx, args, specificMigration, next);
+        return await this._runInteractive(
+          ctx,
+          args,
+          singleMigration,
+          undefined,
+          effectiveRetired,
+        );
       },
     });
   }
@@ -223,8 +344,15 @@ export class Migrations<
     args: MigrationArgs,
     fnRef?: MigrationFunctionReference,
     next?: { name: string; fnHandle: string }[],
+    retiredSet: ReadonlySet<string> = this.retiredSet,
   ) {
     const name = args.fn ? this.prefixedName(args.fn) : getFunctionName(fnRef!);
+    const argNextNames = args.next?.map((nextFn) => this.prefixedName(nextFn));
+    assertNamesNotRetired(
+      [name, ...(next ?? []).map((n) => n.name), ...(argNextNames ?? [])],
+      retiredSet,
+      "run",
+    );
     async function makeFn(fn: string) {
       try {
         return await createFunctionHandle(
@@ -241,12 +369,12 @@ export class Migrations<
     const fnHandle = args.fn
       ? await makeFn(name)
       : await createFunctionHandle(fnRef!);
-    if (args.next) {
+    if (argNextNames) {
       next = (next ?? []).concat(
         await Promise.all(
-          args.next.map(async (nextFn) => ({
-            name: this.prefixedName(nextFn),
-            fnHandle: await makeFn(this.prefixedName(nextFn)),
+          argNextNames.map(async (nextName) => ({
+            name: nextName,
+            fnHandle: await makeFn(nextName),
           })),
         ),
       );
@@ -376,6 +504,11 @@ export class Migrations<
     )({
       args: vMigrationArgs,
       handler: async (ctx, args) => {
+        let metadata: { name: string; componentPath: string } | undefined;
+        if (this.retiredSet.size > 0) {
+          metadata = await getFunctionMetadata();
+          assertNamesNotRetired([metadata.name], this.retiredSet, "run");
+        }
         // Auto-detect function name for direct CLI/dashboard invocation.
         // The component always provides cursor and dryRun when scheduling
         // batches, so if either is missing this is a direct invocation.
@@ -390,7 +523,7 @@ export class Migrations<
             });
             return;
           }
-          const metadata = await getFunctionMetadata();
+          metadata ??= await getFunctionMetadata();
           if (args.fn && this.prefixedName(args.fn) !== metadata.name) {
             const componentFlag = metadata.componentPath
               ? ` --component ${metadata.componentPath}`
@@ -598,6 +731,7 @@ export class Migrations<
     },
   ) {
     const name = getFunctionName(fnRef);
+    assertNamesNotRetired([name], this.retiredSet, "run");
     // Bail if it's already running to avoid an OCC conflict with its batches.
     // Skip this when resetting, which explicitly asks to restart.
     if (!opts?.reset) {
@@ -651,18 +785,17 @@ export class Migrations<
    */
   async runSerially(
     ctx: MutationCtx | ActionCtx,
-    fnRefs: MigrationFunctionReference[],
+    fnRefs: readonly MigrationFunctionReference[],
   ) {
     if (fnRefs.length === 0) return;
+    const names = fnRefs.map(getFunctionName);
+    assertNamesNotRetired(names, this.retiredSet, "run");
     const [fnRef, ...rest] = fnRefs;
-    const name = getFunctionName(fnRef);
+    const name = names[0]!;
     // Bail if any migration in the series is already running, to avoid an OCC
     // conflict with its batches - the common case when re-running a post-deploy
     // script.
-    const inProgress = await this.anyInProgress(
-      ctx,
-      fnRefs.map(getFunctionName),
-    );
+    const inProgress = await this.anyInProgress(ctx, names);
     if (inProgress) return inProgress;
     const next = await Promise.all(
       rest.map(async (fnRef) => ({
@@ -691,7 +824,7 @@ export class Migrations<
       migrations,
       limit,
     }: {
-      migrations?: (string | MigrationFunctionReference)[];
+      migrations?: readonly (string | MigrationFunctionReference)[];
       limit?: number;
     },
   ): Promise<MigrationStatus[]> {
@@ -740,17 +873,12 @@ export class Migrations<
   // Helper to prefix the name with the location.
   // migrationsLocationPrefix of "bar/baz:" and name "foo" => "bar/baz:foo"
   private prefixedName(name: string) {
-    return this.options?.migrationsLocationPrefix && !name.includes(":")
-      ? `${this.options.migrationsLocationPrefix}${name}`
-      : name;
+    if (this.options?.migrationsLocationPrefix && !name.includes(":")) {
+      return this.options.migrationsLocationPrefix + name;
+    }
+    return name;
   }
 }
-
-export type MigrationFunctionReference = FunctionReference<
-  "mutation",
-  "internal",
-  MigrationArgs
->;
 
 /**
  * Start a migration and run it synchronously until it's done.
@@ -802,6 +930,11 @@ export async function runToCompletion(
      * It's helpful to see what it would do without committing the transaction.
      */
     dryRun?: boolean;
+    /**
+     * Optional retired migration tombstones. If the target migration name
+     * matches a retired tombstone, `runToCompletion` refuses to execute it.
+     */
+    retired?: readonly string[];
   },
 ): Promise<MigrationStatus> {
   let cursor = opts?.cursor;
@@ -809,7 +942,12 @@ export async function runToCompletion(
     name = getFunctionName(fnRef),
     batchSize,
     dryRun = false,
+    retired,
   } = opts ?? {};
+  if (retired !== undefined) {
+    const retiredSet = new Set(validateRetiredMigrations(retired));
+    assertNamesNotRetired([name], retiredSet, "run");
+  }
   const address = getFunctionAddress(fnRef);
   const fnHandle =
     address.functionHandle ?? (await createFunctionHandle(fnRef));
