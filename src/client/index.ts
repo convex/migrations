@@ -586,6 +586,9 @@ export class Migrations<
    * @param opts.batchSize The number of documents to process in a batch.
    * @param opts.dryRun If true, it will run a batch and then throw an error.
    *   It's helpful to see what it would do without committing the transaction.
+   * @param opts.defer If true, it records the start and schedules the first
+   *   batch instead of running it in this transaction, so a failure in the
+   *   first batch is saved and shows in {@link getStatus}.
    */
   async runOne(
     ctx: MutationCtx | ActionCtx,
@@ -595,6 +598,7 @@ export class Migrations<
       batchSize?: number;
       dryRun?: boolean;
       reset?: boolean;
+      defer?: boolean;
     },
   ) {
     const name = getFunctionName(fnRef);
@@ -611,6 +615,7 @@ export class Migrations<
       batchSize: opts?.batchSize,
       dryRun: opts?.dryRun ?? false,
       reset: opts?.reset,
+      defer: opts?.defer,
     });
   }
 
@@ -648,10 +653,13 @@ export class Migrations<
    *
    * @param ctx Context from a mutation or action. Needs `runMutation`.
    * @param fnRefs The migrations to run in order. Like [internal.migrations.foo].
+   * @param opts.defer If true, it schedules the first batch instead of running
+   *   it in this transaction. See {@link runOne}.
    */
   async runSerially(
     ctx: MutationCtx | ActionCtx,
     fnRefs: MigrationFunctionReference[],
+    opts?: { defer?: boolean },
   ) {
     if (fnRefs.length === 0) return;
     const [fnRef, ...rest] = fnRefs;
@@ -675,6 +683,7 @@ export class Migrations<
       fnHandle: await createFunctionHandle(fnRef),
       next,
       dryRun: false,
+      defer: opts?.defer,
     });
   }
 

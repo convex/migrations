@@ -38,6 +38,7 @@ const runMigrationArgs = {
   ),
   dryRun: v.boolean(),
   reset: v.optional(v.boolean()),
+  defer: v.optional(v.boolean()),
 };
 
 export const migrate = mutation({
@@ -45,9 +46,13 @@ export const migrate = mutation({
   returns: migrationStatus,
   handler: async (ctx, args) => {
     // Step 1: Get or create the state.
-    const { fnHandle, batchSize, next: next_, dryRun, name } = args;
+    const { defer, ...batchArgs } = args;
+    const { fnHandle, batchSize, next: next_, dryRun, name } = batchArgs;
     if (batchSize !== undefined && batchSize <= 0) {
       throw new Error("Batch size must be greater than 0");
+    }
+    if (defer && dryRun) {
+      throw new Error("A dry run can't be deferred");
     }
     if (!fnHandle.startsWith("function://")) {
       throw new Error(
@@ -74,16 +79,19 @@ export const migrate = mutation({
       ))!;
 
     // Reset explicitly on null, even when the saved cursor is already null.
-    if (state.cursor !== args.cursor || args.cursor === null) {
+    if (defer || state.cursor !== args.cursor || args.cursor === null) {
       // This happens if:
       // 1. The migration is being started/resumed (args.cursor unset).
       // 2. The migration is being reset or resumed at a different cursor.
       // 3. There are two instances of the same migration racing.
+      // 4. A deferred start, which must not schedule a second worker.
       const worker =
         state.workerId &&
         (await ctx.db.system.get("_scheduled_functions", state.workerId));
+      const { scheduledFunctionId } = await ctx.meta.getRequestMetadata();
       if (
         worker &&
+        worker._id !== scheduledFunctionId &&
         (worker.state.kind === "pending" || worker.state.kind === "inProgress")
       ) {
         // Case 3. The migration is already in progress.
@@ -97,6 +105,10 @@ export const migrate = mutation({
         state.latestStart = Date.now();
         state.latestEnd = undefined;
         state.processed = 0;
+      }
+      // The scheduled worker runs the first batch, so a past failure no longer stands.
+      if (defer) {
+        state.error = undefined;
       }
       // For Case 1, Step 2 will take the right action.
     }
@@ -112,7 +124,7 @@ export const migrate = mutation({
 
     try {
       // Step 2: Run the migration.
-      if (!state.isDone) {
+      if (!state.isDone && !defer) {
         const result = await ctx.runMutation(
           fnHandle as MigrationFunctionHandle,
           {
@@ -132,7 +144,7 @@ export const migrate = mutation({
       } else if (!state.isDone) {
         // Recursively schedule the next batch.
         state.workerId = await ctx.scheduler.runAfter(0, api.lib.migrate, {
-          ...args,
+          ...batchArgs,
           cursor: state.cursor,
         });
       } else {
@@ -251,8 +263,7 @@ async function getMigrationState(
     migration.workerId &&
     (await ctx.db.system.get("_scheduled_functions", migration.workerId));
   const args = worker?.args[0] as
-    | ObjectType<typeof runMigrationArgs>
-    | undefined;
+    ObjectType<typeof runMigrationArgs> | undefined;
   const state = migration.isDone
     ? "success"
     : migration.error || worker?.state.kind === "failed"
