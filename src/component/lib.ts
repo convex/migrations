@@ -86,9 +86,14 @@ export const migrate = mutation({
         worker &&
         (worker.state.kind === "pending" || worker.state.kind === "inProgress")
       ) {
-        // Case 3. The migration is already in progress.
-        console.debug({ state, worker });
-        return getMigrationState(ctx, state);
+        const { scheduledFunctionId } = await ctx.meta.getRequestMetadata();
+        if (!args.reset || worker._id === scheduledFunctionId) {
+          // Case 3. The migration is already in progress.
+          console.debug({ state, worker });
+          return getMigrationState(ctx, state);
+        }
+        // A reset replaces the running worker. A worker can't cancel itself.
+        await ctx.scheduler.cancel(worker._id);
       }
       // Case 2. Update the cursor.
       if (args.cursor !== undefined) {
