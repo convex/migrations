@@ -251,8 +251,7 @@ async function getMigrationState(
     migration.workerId &&
     (await ctx.db.system.get("_scheduled_functions", migration.workerId));
   const args = worker?.args[0] as
-    | ObjectType<typeof runMigrationArgs>
-    | undefined;
+    ObjectType<typeof runMigrationArgs> | undefined;
   const state = migration.isDone
     ? "success"
     : migration.error || worker?.state.kind === "failed"
@@ -270,7 +269,9 @@ async function getMigrationState(
     isDone: migration.isDone,
     latestStart: migration.latestStart,
     latestEnd: migration.latestEnd,
-    error: migration.error,
+    error:
+      migration.error ??
+      (worker?.state.kind === "failed" ? worker.state.error : undefined),
     state,
     batchSize: args?.batchSize,
     next: args?.next?.map((n: { name: string }) => n.name),

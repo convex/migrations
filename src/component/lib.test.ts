@@ -30,6 +30,12 @@ const { api, createTest } = app.defineModules({
         };
       },
     }),
+    failingMigration: app.mutation({
+      args: vMigrationArgs,
+      handler: async (): Promise<MigrationResult> => {
+        throw new Error("worker crashed");
+      },
+    }),
     inProgressMigration: app.mutation({
       args: vMigrationArgs,
       handler: async (): Promise<MigrationResult> => {
@@ -93,6 +99,35 @@ describe("migrate", () => {
     await expect(t.mutation(api.lib.migrate, args)).rejects.toThrow(
       "Invalid fnHandle",
     );
+  });
+});
+
+describe("getStatus", () => {
+  test("reports the error of a worker that failed outside a batch", async () => {
+    vi.useFakeTimers();
+    const t = createTest();
+    await t.run(async (ctx) => {
+      const workerId = await ctx.scheduler.runAfter(
+        0,
+        api.fns.failingMigration,
+        {},
+      );
+      await ctx.db.insert("migrations", {
+        name: "crashedMigration",
+        latestStart: Date.now(),
+        workerId,
+        isDone: false,
+        cursor: "cursor_after_10",
+        processed: 10,
+      });
+    });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    const [status] = await t.query(api.lib.getStatus, {
+      names: ["crashedMigration"],
+    });
+    expect(status?.state).toBe("failed");
+    expect(status?.error).toContain("worker crashed");
+    vi.useRealTimers();
   });
 });
 
