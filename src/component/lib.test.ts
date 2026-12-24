@@ -30,6 +30,28 @@ const { api, createTest } = app.defineModules({
         };
       },
     }),
+    pacedMigration: app.mutation({
+      args: vMigrationArgs,
+      handler: async (): Promise<MigrationResult> => {
+        return {
+          isDone: false,
+          continueCursor: "cursor_after_10",
+          processed: 10,
+          delay: 5000,
+        };
+      },
+    }),
+    pacedDoneMigration: app.mutation({
+      args: vMigrationArgs,
+      handler: async (): Promise<MigrationResult> => {
+        return {
+          isDone: true,
+          continueCursor: "foo",
+          processed: 1,
+          delay: 5000,
+        };
+      },
+    }),
     inProgressMigration: app.mutation({
       args: vMigrationArgs,
       handler: async (): Promise<MigrationResult> => {
@@ -93,6 +115,53 @@ describe("migrate", () => {
     await expect(t.mutation(api.lib.migrate, args)).rejects.toThrow(
       "Invalid fnHandle",
     );
+  });
+});
+
+describe("delay", () => {
+  test("schedules the next batch after the delay a batch returns", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1000);
+    const t = createTest();
+    const fnHandle = await t.run(() =>
+      createFunctionHandle(api.fns.pacedMigration),
+    );
+    await t.mutation(api.lib.migrate, {
+      name: "paced",
+      fnHandle,
+      dryRun: false,
+    });
+    const scheduled = await t.run(async (ctx) => {
+      const state = await ctx.db.query("migrations").unique();
+      return ctx.db.system.get("_scheduled_functions", state!.workerId!);
+    });
+    expect(scheduled?.scheduledTime).toBe(6000);
+    vi.useRealTimers();
+  });
+
+  test("schedules the next migration in a series after the delay", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1000);
+    const t = createTest();
+    const [first, second] = await t.run(() =>
+      Promise.all([
+        createFunctionHandle(api.fns.pacedDoneMigration),
+        createFunctionHandle(api.fns.doneMigration2),
+      ]),
+    );
+    await t.mutation(api.lib.migrate, {
+      name: "paced",
+      fnHandle: first,
+      next: [{ name: "after", fnHandle: second }],
+      dryRun: false,
+    });
+    const times = await t.run(async (ctx) =>
+      (await ctx.db.system.query("_scheduled_functions").collect()).map(
+        (job) => job.scheduledTime,
+      ),
+    );
+    expect(times).toEqual([6000]);
+    vi.useRealTimers();
   });
 });
 

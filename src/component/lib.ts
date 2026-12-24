@@ -110,6 +110,7 @@ export const migrate = mutation({
       }
     }
 
+    let delay = 0;
     try {
       // Step 2: Run the migration.
       if (!state.isDone) {
@@ -123,6 +124,7 @@ export const migrate = mutation({
           },
         );
         updateState(result);
+        delay = result.delay ?? 0;
         state.error = undefined;
       }
 
@@ -131,7 +133,7 @@ export const migrate = mutation({
         state.workerId = undefined;
       } else if (!state.isDone) {
         // Recursively schedule the next batch.
-        state.workerId = await ctx.scheduler.runAfter(0, api.lib.migrate, {
+        state.workerId = await ctx.scheduler.runAfter(delay, api.lib.migrate, {
           ...args,
           cursor: state.cursor,
         });
@@ -149,7 +151,7 @@ export const migrate = mutation({
           if (args.reset || !doc || !doc.isDone) {
             const [nextFn, ...rest] = next.slice(i);
             if (nextFn) {
-              await ctx.scheduler.runAfter(0, api.lib.migrate, {
+              await ctx.scheduler.runAfter(delay, api.lib.migrate, {
                 name: nextFn.name,
                 fnHandle: nextFn.fnHandle,
                 next: rest,
@@ -251,8 +253,7 @@ async function getMigrationState(
     migration.workerId &&
     (await ctx.db.system.get("_scheduled_functions", migration.workerId));
   const args = worker?.args[0] as
-    | ObjectType<typeof runMigrationArgs>
-    | undefined;
+    ObjectType<typeof runMigrationArgs> | undefined;
   const state = migration.isDone
     ? "success"
     : migration.error || worker?.state.kind === "failed"
