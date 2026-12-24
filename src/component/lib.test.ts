@@ -1,5 +1,6 @@
 import { defineTestApp } from "convex-test";
 import { createFunctionHandle } from "convex/server";
+import { ConvexError } from "convex/values";
 import { describe, expect, test, vi } from "vitest";
 import type { MigrationResult } from "../client/index.js";
 import { vMigrationArgs } from "../shared.js";
@@ -195,6 +196,31 @@ describe("It doesn't attempt a migration if it's already done", () => {
       dryRun: false,
     });
     expect(result.isDone).toBe(true);
+  });
+
+  test("a dry run reports the finished migration as a DRY RUN error", async () => {
+    const t = createTest();
+    await t.run((ctx) =>
+      ctx.db.insert("migrations", {
+        name: "testMigration",
+        latestStart: Date.now(),
+        isDone: true,
+        cursor: "foo",
+        processed: 1,
+      }),
+    );
+    const error = await t
+      .mutation(api.lib.migrate, {
+        name: "testMigration",
+        fnHandle: "function://invalid",
+        dryRun: true,
+      })
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ConvexError);
+    expect((error as ConvexError<{ kind: string }>).data).toMatchObject({
+      kind: "DRY RUN",
+      status: { name: "testMigration", isDone: true, state: "success" },
+    });
   });
 });
 
