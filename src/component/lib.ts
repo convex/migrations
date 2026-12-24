@@ -348,6 +348,8 @@ export const clearAll = mutation({
       .order("desc")
       .take(100);
     for (const m of results) {
+      // A pending worker would otherwise recreate the row and keep migrating.
+      await cancelMigration(ctx, m);
       await ctx.db.delete("migrations", m._id);
     }
     if (results.length === 100) {
