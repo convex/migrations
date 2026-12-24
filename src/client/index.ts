@@ -146,8 +146,7 @@ export class Migrations<
    */
   runner(
     specificMigrationOrSeries?:
-      | MigrationFunctionReference
-      | MigrationFunctionReference[],
+      MigrationFunctionReference | MigrationFunctionReference[],
   ) {
     return internalMutationGeneric({
       args: vMigrationArgs,
@@ -813,6 +812,7 @@ export async function runToCompletion(
   const address = getFunctionAddress(fnRef);
   const fnHandle =
     address.functionHandle ?? (await createFunctionHandle(fnRef));
+  let previous = cursor;
   while (true) {
     const status = await ctx.runMutation(component.lib.migrate, {
       name,
@@ -822,19 +822,22 @@ export async function runToCompletion(
       dryRun,
       oneBatchOnly: true,
     });
-    if (status.isDone) {
+    if (status.isDone || status.state === "inProgress") {
       return status;
     }
     if (status.error) {
       throw new Error(status.error);
     }
-    if (!status.cursor || status.cursor === cursor) {
+    if (!status.cursor || status.cursor === previous) {
       throw new Error(
         "Invariant violation: Migration did not make progress." +
           `\nStatus: ${JSON.stringify(status)}`,
       );
     }
-    cursor = status.cursor;
+    // Resume from the saved cursor, which another runner may have advanced.
+    // Passing our own would rewind it.
+    cursor = undefined;
+    previous = status.cursor;
   }
 }
 
