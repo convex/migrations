@@ -91,6 +91,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         {
           batchSize?: number;
           cursor?: string | null;
+          defer?: boolean;
           dryRun: boolean;
           fnHandle: string;
           name: string;
